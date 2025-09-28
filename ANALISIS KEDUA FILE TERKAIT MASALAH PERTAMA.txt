@@ -1,0 +1,1290 @@
+apakah maksud anda begin ? dengan begini maka masalah pertama sudah 100% selesai ? : 
+1. admin_screen.dart
+
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:location/location.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:socket_io_client/socket_io_client.dart' as socket_io;
+
+import '../services/ambulance_service.dart';
+import '../services/auth_service.dart';
+import '../models/chat_message.dart';
+import '../models/call_history_item.dart';
+import '../config/api_config.dart';
+import 'chat_screen.dart';
+import 'conversation_list_screen.dart';
+
+class AdminScreen extends StatefulWidget {
+  const AdminScreen({super.key});
+
+  @override
+  State<AdminScreen> createState() => _AdminScreenState();
+}
+
+class _AdminScreenState extends State<AdminScreen> with WidgetsBindingObserver {
+  final AmbulanceService _ambulanceService = AmbulanceService();
+  final AuthService _authService = AuthService();
+
+  bool _isLocationTrackingEnabled = false;
+  bool _isBusy = false;
+  String _locationStatus = 'Lokasi tidak aktif';
+
+  socket_io.Socket? _socket;
+  late int _adminId;
+  late int _currentUserId;
+
+  List<CallHistoryItem> _callHistory = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initializeAdminPanel();
+    _initAdminChatSocket();
+    _fetchCallHistory();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _socket?.disconnect();
+    _socket?.destroy();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_socket?.connected == false) {
+        _socket?.connect();
+        debugPrint('Admin socket reconnect attempted');
+      }
+    } else if (state == AppLifecycleState.paused) {
+      _socket?.disconnect();
+      debugPrint('Admin socket disconnected on pause');
+    }
+  }
+
+  Future<void> _initializeAdminPanel() async {
+    await _fetchInitialIsBusy();
+    await _loadSavedTrackingFlag();
+    await _checkLocationService();
+  }
+
+  Future<void> _fetchInitialIsBusy() async {
+    try {
+      final ambLoc = await _ambulanceService.getAmbulanceLocation();
+      debugPrint('Initial isBusy from server: ${ambLoc.isBusy}');
+      setState(() {
+        _isBusy = ambLoc.isBusy;
+      });
+    } catch (e) {
+      debugPrint('Error fetching initial isBusy: $e');
+    }
+  }
+
+  Future<void> _loadSavedTrackingFlag() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final enabled = prefs.getBool('trackingEnabled') ?? false;
+      if (enabled) {
+        setState(() {
+          _isLocationTrackingEnabled = true;
+          _locationStatus = 'Pelacakan lokasi dilanjutkan';
+        });
+        _startPeriodicUpdates();
+      } else {
+        setState(() {
+          _isLocationTrackingEnabled = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('Error loading tracking flag: $e');
+    }
+  }
+
+  Future<void> _checkLocationService() async {
+    try {
+      final loc = Location();
+      bool serviceEnabled = await loc.serviceEnabled();
+      if (!serviceEnabled) {
+        serviceEnabled = await loc.requestService();
+      }
+      PermissionStatus permissionGranted = await loc.hasPermission();
+      if (permissionGranted == PermissionStatus.denied) {
+        permissionGranted = await loc.requestPermission();
+      }
+      if (serviceEnabled && permissionGranted == PermissionStatus.granted) {
+        final location = await loc.getLocation();
+        setState(() {
+          _locationStatus =
+              'Lokasi terdeteksi: ${location.latitude}, ${location.longitude}';
+        });
+      } else {
+        setState(() {
+          _locationStatus = 'Izin lokasi ditolak atau layanan mati';
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _locationStatus = 'Error cek layanan lokasi: $e';
+      });
+    }
+  }
+
+  Future<void> _toggleLocationTracking() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (_isLocationTrackingEnabled) {
+      // 1) Simpan flag lokal
+      await prefs.setBool('trackingEnabled', false);
+      setState(() {
+        _isLocationTrackingEnabled = false;
+        _locationStatus = 'Pelacakan lokasi dinonaktifkan';
+      });
+      // 2) Kirim event ke server agar backend mem-broadcast 'ambulanceTrackingDisabled'
+      _socket?.emit('toggleAmbulanceTracking', {'enabled': false});
+    } else {
+      try {
+        // (…izin lokasi dan permintaan lokasi seperti sebelumnya…)
+        final loc = Location();
+        bool serviceEnabled = await loc.serviceEnabled();
+        if (!serviceEnabled) {
+          serviceEnabled = await loc.requestService();
+        }
+        PermissionStatus permissionGranted = await loc.hasPermission();
+        if (permissionGranted == PermissionStatus.denied) {
+          permissionGranted = await loc.requestPermission();
+        }
+        if (!(serviceEnabled &&
+            permissionGranted == PermissionStatus.granted)) {
+          setState(() {
+            _locationStatus = 'Izin lokasi tidak diberikan';
+          });
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+                content: Text('Izin lokasi diperlukan untuk melacak lokasi.')),
+          );
+          return;
+        }
+
+        final location = await loc.getLocation();
+        if (location.latitude != null && location.longitude != null) {
+          // 1) Update backend lokasi beserta isBusy
+          await _ambulanceService.updateAmbulanceLocation(
+            location.latitude!,
+            location.longitude!,
+            isBusy: _isBusy,
+          );
+          // 2) Simpan flag lokal
+          await prefs.setBool('trackingEnabled', true);
+          if (!mounted) return;
+          setState(() {
+            _isLocationTrackingEnabled = true;
+            _locationStatus =
+                'Pelacakan lokasi diaktifkan: ${location.latitude}, ${location.longitude}';
+          });
+          _startPeriodicUpdates();
+          // 3) Kirim event ke server agar backend mem-broadcast 'ambulanceTrackingEnabled'
+          _socket?.emit('toggleAmbulanceTracking', {'enabled': true});
+        } else {
+          setState(() {
+            _locationStatus = 'Tidak dapat mengakses lokasi';
+          });
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Gagal mengakses lokasi.')),
+          );
+        }
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _locationStatus = 'Error: $e';
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal mengaktifkan pelacakan lokasi: $e')),
+        );
+      }
+    }
+  }
+
+  void _startPeriodicUpdates() {
+    Future.delayed(const Duration(seconds: 10), () async {
+      if (!_isLocationTrackingEnabled || !mounted) return;
+
+      try {
+        final loc = Location();
+        final location = await loc.getLocation();
+        if (location.latitude != null && location.longitude != null) {
+          await _ambulanceService.updateAmbulanceLocation(
+            location.latitude!,
+            location.longitude!,
+            isBusy: _isBusy,
+          );
+          if (mounted) {
+            setState(() {
+              _locationStatus =
+                  'Lokasi diperbarui: ${location.latitude}, ${location.longitude}';
+            });
+          }
+        }
+      } catch (e) {
+        debugPrint('Error updating location: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Gagal memperbarui lokasi: $e')),
+          );
+        }
+      }
+
+      if (mounted && _isLocationTrackingEnabled) {
+        _startPeriodicUpdates();
+      }
+    });
+  }
+
+  Future<void> _toggleIsBusy(bool value) async {
+    setState(() => _isBusy = value);
+    try {
+      final loc = Location();
+      final location = await loc.getLocation();
+      if (location.latitude != null && location.longitude != null) {
+        await _ambulanceService.updateAmbulanceLocation(
+          location.latitude!,
+          location.longitude!,
+          isBusy: _isBusy,
+        );
+        // Verifikasi status dari backend untuk sinkronisasi
+        final ambLoc = await _ambulanceService.getAmbulanceLocation();
+        if (mounted) {
+          setState(() {
+            _isBusy = ambLoc.isBusy;
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('Error updating isBusy: $e');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal memperbarui status: $e')),
+      );
+      // Kembalikan status lokal jika gagal
+      setState(() => _isBusy = !value);
+    }
+  }
+
+  Future<void> _initAdminChatSocket() async {
+    try {
+      final user = await _authService.getCurrentUser();
+      if (user == null) return;
+      _currentUserId = user.id;
+      _adminId = _currentUserId;
+
+      _socket = socket_io.io(
+        ApiConfig.socketUrl,
+        socket_io.OptionBuilder()
+            .setTransports(['websocket'])
+            .disableAutoConnect()
+            .build(),
+      );
+
+      _socket!.onConnect((_) {
+        debugPrint('Admin socket connected: ${_socket!.id}');
+        _socket!.emit('join', _adminId.toString());
+      });
+
+      _socket!.on('reconnect', (_) {
+        debugPrint('Admin socket reconnected');
+        _socket!.emit('join', _adminId.toString());
+      });
+
+      _socket!.on('newMessage', (data) {
+        try {
+          final Map<String, dynamic> map = (data is Map)
+              ? Map<String, dynamic>.from(data)
+              : <String, dynamic>{};
+          final msg = ChatMessage.fromJson(map);
+          if (msg.receiverId == _adminId && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                    'Pesan baru dari userId ${msg.senderId}: ${_previewMessage(msg)}'),
+                action: SnackBarAction(
+                  label: 'Buka Chat',
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => ChatScreen(
+                          targetUserId: msg.senderId,
+                          targetUsername: 'User ${msg.senderId}',
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                duration: const Duration(seconds: 5),
+              ),
+            );
+          }
+        } catch (e) {
+          debugPrint('Error parsing admin newMessage: $e');
+        }
+      });
+
+      _socket!.on('ambulanceLocationUpdated', (data) {
+        debugPrint('Received ambulanceLocationUpdated in admin: $data');
+        if (!mounted) return;
+        setState(() {
+          _locationStatus = '(${data['latitude']}, ${data['longitude']}) • '
+              '${data['isBusy'] ? 'Sibuk' : 'Bebas'} • '
+              '${data['addressText'] ?? '-'}';
+          _isBusy = data['isBusy']; // Sinkronkan _isBusy dengan event
+        });
+      });
+
+      _socket!.on('newCall', (data) {
+        try {
+          final call = CallHistoryItem.fromJson(data);
+          setState(() {
+            _callHistory.insert(0, call);
+            _callHistory.sort((a, b) => b.calledAt.compareTo(a.calledAt));
+          });
+        } catch (e) {
+          debugPrint('Error parsing newCall: $e');
+        }
+      });
+
+      _socket!.on('callDeleted', (data) {
+        try {
+          final id = data['id'];
+          setState(() {
+            _callHistory.removeWhere((c) => c.id == id);
+            _callHistory.sort((a, b) => b.calledAt.compareTo(a.calledAt));
+          });
+        } catch (e) {
+          debugPrint('Error parsing callDeleted: $e');
+        }
+      });
+
+      _socket!.onDisconnect((_) {
+        debugPrint('Admin socket disconnected');
+      });
+
+      _socket!.connect();
+    } catch (e) {
+      debugPrint('Error initializing admin chat socket: $e');
+    }
+  }
+
+  String _previewMessage(ChatMessage msg) {
+    if (msg.content != null && msg.content!.isNotEmpty) {
+      return msg.content!.length <= 30
+          ? msg.content!
+          : '${msg.content!.substring(0, 30)}...';
+    }
+    if (msg.imageUrl != null) return '[Gambar]';
+    if (msg.latitude != null && msg.longitude != null) return '[Lokasi]';
+    if (msg.emoticonCode != null) return msg.emoticonCode!;
+    return '[Pesan baru]';
+  }
+
+  void _openInboxChat() async {
+    try {
+      final user = await _authService.getCurrentUser();
+      if (!mounted) {
+        return;
+      }
+      if (user != null && user.isAdmin) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ConversationListScreen(
+              currentUserId: user.id,
+            ),
+          ),
+        );
+      } else {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Session admin tidak valid')),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error membuka inbox chat: $e');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal membuka inbox: $e')),
+      );
+    }
+  }
+
+  Future<void> _fetchCallHistory() async {
+    try {
+      final history = await _ambulanceService.getCallHistory();
+      setState(() {
+        _callHistory = history;
+        _callHistory.sort((a, b) => b.calledAt.compareTo(a.calledAt));
+      });
+    } catch (e) {
+      debugPrint('Error fetching call history: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal memuat riwayat panggilan: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _deleteCallHistory(int id) async {
+    try {
+      await _ambulanceService.deleteCallHistory(id);
+      setState(() {
+        _callHistory.removeWhere((c) => c.id == id);
+        _callHistory.sort((a, b) => b.calledAt.compareTo(a.calledAt));
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Riwayat panggilan dihapus')),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error deleting call history: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal menghapus riwayat panggilan: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Panel Admin Ambulan'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.inbox),
+            tooltip: 'Inbox Chat',
+            onPressed: _openInboxChat,
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Panel Kontrol Ambulan',
+                style: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 24),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Status Lokasi GPS',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(_locationStatus),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Switch(
+                            value: _isLocationTrackingEnabled,
+                            onChanged: (value) => _toggleLocationTracking(),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            _isLocationTrackingEnabled
+                                ? 'Pelacakan Aktif'
+                                : 'Pelacakan Nonaktif',
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Switch(
+                            value: _isBusy,
+                            onChanged: (value) => _toggleIsBusy(value),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            _isBusy
+                                ? 'Status: Sibuk (Panggilan Lain)'
+                                : 'Status: Bebas',
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                onPressed: _initializeAdminPanel,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh Status'),
+              ),
+              const SizedBox(height: 24),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Riwayat Panggilan',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _callHistory.isEmpty
+                          ? const Text('Belum ada riwayat panggilan')
+                          : ListView.builder(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: _callHistory.length,
+                              itemBuilder: (context, index) {
+                                final call = _callHistory[index];
+                                return ListTile(
+                                  title: Text(call.userName),
+                                  subtitle: Text(call.formattedDate),
+                                  trailing: IconButton(
+                                    icon: const Icon(Icons.delete),
+                                    onPressed: () =>
+                                        _deleteCallHistory(call.id),
+                                  ),
+                                );
+                              },
+                            ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 24),
+              const Text(
+                'Informasi Penggunaan:',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                '1. Aktifkan pelacakan lokasi untuk mengirim posisi ambulan ke server',
+                style: TextStyle(fontSize: 14),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '2. Posisi akan diperbarui secara otomatis setiap 10 detik',
+                style: TextStyle(fontSize: 14),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '3. Gunakan switch “Sibuk” Sahabat Poker Online',
+                style: TextStyle(fontSize: 14),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '4. Pastikan GPS perangkat aktif untuk akurasi yang baik',
+                style: TextStyle(fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+2. Cek Juga Apakah Dengan Kode Perbaikan admin_screen.dart tersebut maka akan benar benar 100% terintegrasi dengan map_widget.dart
+// frontend/lib/widgets/map_widget.dart
+
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:socket_io_client/socket_io_client.dart' as socket_io;
+import 'package:shared_preferences/shared_preferences.dart'; // Tambahkan untuk caching
+import '../models/ambulance_model.dart';
+import '../services/ambulance_service.dart';
+import '../services/auth_service.dart';
+import '../screens/chat_screen.dart';
+import '../widgets/comment_widget.dart';
+import '../config/api_config.dart'; // Asumsi ada file konfigurasi untuk URL Socket.IO
+
+class MapWidget extends StatefulWidget {
+  final bool isAdmin;
+  final bool isUser;
+  final bool trackingEnabled;
+
+  const MapWidget({
+    super.key,
+    required this.isAdmin,
+    this.isUser = false,
+    required this.trackingEnabled,
+  });
+
+  @override
+  State<MapWidget> createState() => _MapWidgetState();
+}
+
+class _MapWidgetState extends State<MapWidget> {
+  final AmbulanceService _ambulanceService = AmbulanceService();
+  final AuthService _authService = AuthService();
+
+  AmbulanceLocation? _ambulanceLocation;
+  LatLng? _userPosition;
+  late Timer _timer;
+  final MapController _mapController = MapController();
+  bool _hasShownBusy = false;
+  String? addressText;
+  bool isBusyLocal = false;
+  socket_io.Socket? _socket; // Socket utama
+
+  // SOLUSI MASALAH 1: Tambahan variabel untuk kontrol tampilan marker
+  bool _showAmbulanceMarker = false;
+  bool _isMapReady = false;
+
+  // SOLUSI MASALAH 4: Tambahan variabel untuk tracking status pelacakan
+  bool _trackingActiveFromServer = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCachedData(); // Muat data cache untuk lokasi ambulans dan status peta
+    if (widget.trackingEnabled || widget.isUser) {
+      // Aktifkan untuk pengguna biasa
+      _fetchAmbulanceLocation();
+      _timer = Timer.periodic(const Duration(seconds: 5), (timer) {
+        _fetchAmbulanceLocation();
+      });
+      _fetchAmbulanceLocationDetail();
+      _initSocket(); // Inisialisasi socket utama
+    }
+    if (widget.isAdmin) {
+      _startLocationTracking();
+    }
+
+    // SOLUSI MASALAH 3: Delay untuk memastikan map controller siap
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _initializeMapAfterRender();
+    });
+
+    // PERBAIKAN 2: Inisialisasi _showAmbulanceMarker setelah cache dimuat
+    Future.delayed(const Duration(milliseconds: 50), () {
+      if (mounted) {
+        setState(() {
+          _showAmbulanceMarker = (widget.trackingEnabled || widget.isUser) &&
+              _trackingActiveFromServer;
+        });
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    if (widget.trackingEnabled || widget.isUser) {
+      // Bersihkan untuk pengguna biasa juga
+      _timer.cancel();
+      _socket?.disconnect(); // Putuskan socket utama
+    }
+    super.dispose();
+  }
+
+  // SOLUSI MASALAH 3: Inisialisasi map setelah render
+  void _initializeMapAfterRender() {
+    setState(() {
+      _isMapReady = true;
+    });
+
+    // PERBAIKAN 4: Tingkatkan delay untuk kompatibilitas perangkat yang lebih lambat
+    if (_ambulanceLocation != null &&
+        (widget.trackingEnabled || widget.isUser)) {
+      Future.delayed(const Duration(milliseconds: 250), () {
+        if (mounted) {
+          _mapController.move(_ambulanceLocation!.position, 14.0);
+        }
+      });
+    }
+  }
+
+  // SOLUSI MASALAH 2: Modifikasi fungsi cache dengan clear cache option
+  Future<void> _loadCachedData() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    // PERBAIKAN 3: Unifikasi flag cache - gunakan satu nama saja
+    final cachedTrackingStatus =
+        prefs.getBool('ambulanceTrackingActive') ?? false;
+    if (!widget.trackingEnabled && !widget.isUser && cachedTrackingStatus) {
+      // Clear cache jika tracking dimatikan
+      await _clearAmbulanceCache();
+      return;
+    }
+
+    // Muat lokasi ambulans
+    final cachedLocation = prefs.getString('lastAmbulanceLocation');
+    final cachedIsBusy = prefs.getBool('lastAmbulanceIsBusy') ?? false;
+    final cachedAddress = prefs.getString('lastAmbulanceAddress');
+    final cachedTrackingActive =
+        prefs.getBool('ambulanceTrackingActive') ?? false;
+
+    if (cachedLocation != null && (widget.trackingEnabled || widget.isUser)) {
+      final parts = cachedLocation.split(',');
+      if (parts.length == 2) {
+        setState(() {
+          _ambulanceLocation = AmbulanceLocation(
+            position: LatLng(double.parse(parts[0]), double.parse(parts[1])),
+            isBusy: cachedIsBusy,
+            updatedAt: DateTime.now(),
+          );
+          addressText = cachedAddress;
+          isBusyLocal = cachedIsBusy;
+          _trackingActiveFromServer = cachedTrackingActive;
+          // SOLUSI MASALAH 1: Update kontrol marker
+          _showAmbulanceMarker =
+              (widget.trackingEnabled || widget.isUser) && cachedTrackingActive;
+        });
+      }
+    }
+
+    // Muat status peta (zoom dan pusat)
+    final cachedLat = prefs.getDouble('mapCenterLat');
+    final cachedLng = prefs.getDouble('mapCenterLng');
+    final cachedZoom = prefs.getDouble('mapZoom');
+    if (cachedLat != null &&
+        cachedLng != null &&
+        cachedZoom != null &&
+        _isMapReady) {
+      _mapController.move(LatLng(cachedLat, cachedLng), cachedZoom);
+    }
+  }
+
+  // SOLUSI MASALAH 2: Fungsi untuk clear cache ambulance
+  Future<void> _clearAmbulanceCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    // PERBAIKAN 3: Clear semua flag dengan nama yang konsisten
+    await prefs.remove('lastAmbulanceLocation');
+    await prefs.remove('lastAmbulanceIsBusy');
+    await prefs.remove('lastAmbulanceAddress');
+    await prefs.remove('ambulanceTrackingActive');
+    setState(() {
+      _ambulanceLocation = null;
+      addressText = null;
+      isBusyLocal = false;
+      _trackingActiveFromServer = false;
+      _showAmbulanceMarker = false;
+    });
+  }
+
+  // SOLUSI MASALAH 2: Modifikasi fungsi cache dengan tracking status
+  Future<void> _cacheAmbulanceLocation(
+      AmbulanceLocation location, String? address) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('lastAmbulanceLocation',
+        '${location.position.latitude},${location.position.longitude}');
+    await prefs.setBool('lastAmbulanceIsBusy', location.isBusy);
+    // PERBAIKAN 3: Gunakan nama flag yang konsisten
+    await prefs.setBool('ambulanceTrackingActive', _trackingActiveFromServer);
+    if (address != null) {
+      await prefs.setString('lastAmbulanceAddress', address);
+    }
+  }
+
+  // Fungsi untuk menyimpan status peta (zoom dan pusat)
+  Future<void> _saveMapState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(
+        'mapCenterLat', _mapController.camera.center.latitude);
+    await prefs.setDouble(
+        'mapCenterLng', _mapController.camera.center.longitude);
+    await prefs.setDouble('mapZoom', _mapController.camera.zoom);
+  }
+
+  // SOLUSI MASALAH 4: Modifikasi inisialisasi socket dengan handling pelacakan dimatikan
+  void _initSocket() {
+    _socket = socket_io.io(ApiConfig.socketUrl,
+        socket_io.OptionBuilder().setTransports(['websocket']).build());
+    _socket!.onConnect((_) {
+      debugPrint('Map socket connected: ${_socket!.id}');
+    });
+
+    // PERBAIKAN 1: Handler untuk update lokasi ambulans dengan payload yang tepat
+    _socket!.on('ambulanceLocationUpdated', (data) {
+      debugPrint('Received ambulanceLocationUpdated: $data');
+
+      // SOLUSI MASALAH 2: Clear cache sebelum update jika perlu
+      if (!_trackingActiveFromServer) {
+        _clearAmbulanceCache();
+      }
+
+      setState(() {
+        _ambulanceLocation = AmbulanceLocation(
+          position: LatLng(data['latitude'], data['longitude']),
+          isBusy: data['isBusy'],
+          updatedAt: DateTime.parse(data['updatedAt']),
+        );
+        addressText = data['addressText'];
+        isBusyLocal = data['isBusy'];
+        // PERBAIKAN 1: Periksa payload trackingActive dari backend
+        _trackingActiveFromServer = data['trackingActive'] ?? true;
+
+        // SOLUSI MASALAH 1: Update kontrol marker berdasarkan status tracking
+        _showAmbulanceMarker = (widget.trackingEnabled || widget.isUser) &&
+            _trackingActiveFromServer;
+
+        if (_isMapReady && _showAmbulanceMarker) {
+          _mapController.move(_ambulanceLocation!.position, 14.0);
+        }
+        _cacheAmbulanceLocation(
+            _ambulanceLocation!, addressText); // Cache lokasi
+        _saveMapState(); // Simpan status peta
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content:
+                Text('Status Ambulan: ${data['isBusy'] ? 'Sibuk' : 'Bebas'}')),
+      );
+    });
+
+    // PERBAIKAN 1: Handler untuk pelacakan dimatikan dengan nama event yang benar
+    _socket!.on('ambulanceTrackingDisabled', (data) {
+      debugPrint('Received ambulanceTrackingDisabled: $data');
+      setState(() {
+        _trackingActiveFromServer = false;
+        _showAmbulanceMarker = false;
+      });
+      _clearAmbulanceCache();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Pelacakan ambulans dimatikan')),
+      );
+    });
+
+    // PERBAIKAN 1: Handler untuk pelacakan diaktifkan dengan nama event yang benar
+    _socket!.on('ambulanceTrackingEnabled', (data) {
+      debugPrint('Received ambulanceTrackingEnabled: $data');
+      setState(() {
+        _trackingActiveFromServer = true;
+        _showAmbulanceMarker = (widget.trackingEnabled || widget.isUser);
+      });
+      if (_showAmbulanceMarker) {
+        _fetchAmbulanceLocationDetail();
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Pelacakan ambulans diaktifkan')),
+      );
+    });
+
+    _socket!.on('reconnect', (_) {
+      debugPrint('Map socket reconnected');
+    });
+    _socket!.onError((error) {
+      debugPrint('Socket error: $error');
+    });
+    _socket!.connect();
+  }
+
+  Future<void> _fetchAmbulanceLocation() async {
+    try {
+      final location = await _ambulanceService.getAmbulanceLocation();
+      setState(() {
+        _ambulanceLocation = location;
+        isBusyLocal = location.isBusy;
+        _trackingActiveFromServer =
+            true; // Assume tracking active if we get data
+        // SOLUSI MASALAH 1: Update kontrol marker
+        _showAmbulanceMarker = (widget.trackingEnabled || widget.isUser) &&
+            _trackingActiveFromServer;
+        _cacheAmbulanceLocation(location, addressText); // Cache lokasi
+        _saveMapState(); // Simpan status peta
+      });
+      if (location.isBusy && !_hasShownBusy) {
+        _hasShownBusy = true;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Ambulan sedang dalam panggilan lain'),
+            ),
+          );
+        }
+      }
+      if (!location.isBusy) _hasShownBusy = false;
+    } catch (e) {
+      debugPrint('Error fetching ambulance location: $e');
+      // SOLUSI MASALAH 4: Handle error dengan mengupdate status tracking
+      setState(() {
+        _trackingActiveFromServer = false;
+        _showAmbulanceMarker = false;
+      });
+    }
+  }
+
+  Future<void> _fetchAmbulanceLocationDetail() async {
+    try {
+      final detail = await _ambulanceService.getAmbulanceLocationDetail();
+      setState(() {
+        addressText = detail.addressText;
+        isBusyLocal = detail.isBusy;
+        _ambulanceLocation = AmbulanceLocation(
+          position: detail.position,
+          isBusy: detail.isBusy,
+          updatedAt: detail.updatedAt,
+        );
+        _trackingActiveFromServer = detail.trackingActive;
+        _showAmbulanceMarker = (widget.trackingEnabled || widget.isUser) &&
+            _trackingActiveFromServer;
+        _cacheAmbulanceLocation(
+            _ambulanceLocation!, addressText); // Cache lokasi
+        if (_isMapReady && _showAmbulanceMarker) {
+          _mapController.move(detail.position, 14.0);
+        }
+        _saveMapState(); // Simpan status peta
+      });
+    } catch (e) {
+      debugPrint('Error fetching ambulance location detail: $e');
+      // SOLUSI MASALAH 4: Handle error dengan mengupdate status tracking
+      setState(() {
+        _trackingActiveFromServer = false;
+        _showAmbulanceMarker = false;
+      });
+    }
+  }
+
+  Future<void> _startLocationTracking() async {
+    Timer.periodic(const Duration(seconds: 10), (timer) async {
+      try {
+        final locationData = await _ambulanceService.getCurrentLocation();
+        if (locationData != null) {
+          await _ambulanceService.updateAmbulanceLocation(
+            locationData.latitude!,
+            locationData.longitude!,
+            isBusy: _ambulanceLocation?.isBusy,
+          );
+        }
+      } catch (e) {
+        debugPrint('Error updating location: $e');
+      }
+    });
+  }
+
+  Future<void> _shareUserLocation() async {
+    try {
+      final locationData = await _ambulanceService.getCurrentLocation();
+      if (locationData != null) {
+        setState(() {
+          _userPosition =
+              LatLng(locationData.latitude!, locationData.longitude!);
+          if (_isMapReady) {
+            _mapController.move(_userPosition!, 14.0);
+          }
+          _saveMapState(); // Simpan status peta
+        });
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Tidak dapat mengakses lokasi')),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('Error getting user location: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _onRefresh() async {
+    if (!widget.trackingEnabled && !widget.isUser) {
+      // Perbarui kondisi untuk pengguna biasa
+      await _fetchAmbulanceLocationDetail();
+      return;
+    }
+    try {
+      await _fetchAmbulanceLocation();
+      await _fetchAmbulanceLocationDetail();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal refresh lokasi: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _onChat() async {
+    final user = await _authService.getCurrentUser();
+    if (user == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Silakan login terlebih dahulu')),
+        );
+      }
+      return;
+    }
+    try {
+      final adminId = await _authService.getAdminId();
+      if (adminId < 1) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Gagal mengambil ID admin')),
+          );
+        }
+        return;
+      }
+      const String targetUsername = 'Admin';
+      if (mounted) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              targetUserId: adminId,
+              targetUsername: targetUsername,
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal membuka chat: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _onCommentPopup() async {
+    final user = await _authService.getCurrentUser();
+    if (user == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Silakan login terlebih dahulu')),
+        );
+      }
+      return;
+    }
+    const int ambulanceId = 1;
+    if (mounted) {
+      showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (ctx) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(context).size.height * 0.6,
+            child: CommentWidget(
+              currentUser: user,
+              ambulanceId: ambulanceId,
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _callNumber(String number) async {
+    final Uri telUri = Uri(scheme: 'tel', path: number);
+    if (await canLaunchUrl(telUri)) {
+      await launchUrl(telUri);
+    } else {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Tidak dapat membuka dialer untuk $number')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const LatLng defaultLocation = LatLng(-7.6298, 111.5247);
+    final LatLng ambulancePosition =
+        _ambulanceLocation?.position ?? defaultLocation;
+
+    return Stack(
+      children: [
+        FlutterMap(
+          mapController: _mapController,
+          options: MapOptions(
+            initialCenter: ambulancePosition,
+            initialZoom: 14.0,
+            onPositionChanged: (position, hasGesture) {
+              if (hasGesture) {
+                _saveMapState(); // Simpan status peta saat pengguna menggeser/pinch
+              }
+            },
+          ),
+          children: [
+            TileLayer(
+              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+              userAgentPackageName: 'com.ambulance.tracker',
+              additionalOptions: const {
+                'attribution': '© OpenStreetMap contributors',
+              },
+            ),
+            MarkerLayer(
+              markers: [
+                // SOLUSI MASALAH 1: Gunakan _showAmbulanceMarker untuk kontrol marker
+                if (_showAmbulanceMarker && _ambulanceLocation != null)
+                  Marker(
+                    point: ambulancePosition,
+                    width: 80,
+                    height: 80,
+                    child: const Column(
+                      children: [
+                        Icon(
+                          Icons.local_hospital,
+                          color: Colors.red,
+                          size: 40,
+                        ),
+                        Text(
+                          'Ambulan',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (_userPosition != null)
+                  Marker(
+                    point: _userPosition!,
+                    width: 80,
+                    height: 80,
+                    child: const Column(
+                      children: [
+                        Icon(
+                          Icons.person_pin_circle,
+                          color: Colors.blue,
+                          size: 40,
+                        ),
+                        Text(
+                          'Anda',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+        Positioned(
+          bottom: 0,
+          right: 0,
+          child: Container(
+            padding: const EdgeInsets.all(2),
+            color: const Color.fromRGBO(255, 255, 255, 0.9),
+            child: const Text(
+              '© OpenStreetMap contributors',
+              style: TextStyle(fontSize: 10),
+            ),
+          ),
+        ),
+        if (widget.isUser)
+          Positioned(
+            bottom: 80,
+            right: 16,
+            child: FloatingActionButton(
+              onPressed: _shareUserLocation,
+              tooltip: 'Bagikan Lokasi Anda',
+              child: const Icon(Icons.my_location),
+            ),
+          ),
+        // SOLUSI MASALAH 1: Update kondisi tampilan panel info
+        if ((widget.trackingEnabled || widget.isUser) && _showAmbulanceMarker)
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: Container(
+              color: const Color.fromRGBO(255, 255, 255, 0.9),
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Saat Ini Ambulan Sedang Berada Di Lokasi:',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    addressText ?? 'Memuat lokasi...',
+                    style: const TextStyle(fontSize: 14),
+                  ),
+                  if (isBusyLocal)
+                    const Text(
+                      'Status: Sedang Sibuk',
+                      style: TextStyle(color: Colors.red),
+                    ),
+                  const SizedBox(height: 8),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        IconButton(
+                          icon: const Icon(Icons.refresh),
+                          tooltip: 'Refresh Lokasi',
+                          onPressed: _onRefresh,
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.chat),
+                          tooltip: 'Chat Admin',
+                          onPressed: _onChat,
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.comment),
+                          tooltip: 'Komentar',
+                          onPressed: _onCommentPopup,
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            Icons.directions_car,
+                            color: isBusyLocal ? Colors.red : Colors.green,
+                          ),
+                          tooltip: 'Status Ambulan',
+                          onPressed: () {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                    'Status Ambulan: ${isBusyLocal ? 'Sibuk' : 'Bebas'}'),
+                              ),
+                            );
+                          },
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.call),
+                          tooltip: 'Panggil 112',
+                          onPressed: () => _callNumber('112'),
+                        ),
+                        // IconButton untuk panggilan 118, 119, dan 123 dihapus
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MADIUN SIAGA 112</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <div class="container">
+      <div class="map-container" id="map"></div>
+      <div class="sidebar">
+        <h2>Comments</h2>
+        <div id="comments-list" class="comments-list"></div>
+        <div class="comment-input-container">
+          <input type="text" id="comment-input" placeholder="Add a comment...">
+          <button id="submit-comment">Send</button>
+        </div>
+      </div>
+    </div>
+    <div class="footer">
+      <img src="../assets/kota-madiun.jpeg" alt="Kota Madiun">
+      <img src="../assets/madiun-siaga112.jpg" alt="Madiun Siaga 112">
+    </div>
+  </div>
+  
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.socket.io/4.6.0/socket.io.min.js"></script>
+  <script src="index.js"></script>
+</body>
+</html>
